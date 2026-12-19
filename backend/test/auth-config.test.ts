@@ -239,7 +239,7 @@ describe("batch encryption key separation", () => {
     };
     expect(typeof exported.units[0]?.scratchSecret).toBe("string");
 
-    const stored = (await repo.getBatchUnits(brand.publicKey(), batch.batchId))[0];
+    const stored = (await repo.getBatchUnits(brand.publicKey(), batch.batchId)).items[0];
     expect(stored?.encryptedSecret).toBeTruthy();
     expect(decryptSecret(stored!.encryptedSecret!, STRONG_BATCH_KEY)).toBe(
       exported.units[0]?.scratchSecret,

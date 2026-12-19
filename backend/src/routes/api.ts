@@ -10,16 +10,22 @@ import {
   verifyMerkleProof,
 } from "@veritag/sdk";
 import { Hono, type Context } from "hono";
+import { streamText } from "hono/streaming";
 import { z } from "zod";
 import type { BackendConfig } from "../config.js";
-import type { Repository, UnitRecord } from "../db/repository.js";
+import type {
+  ClaimRecord,
+  PaginationParams,
+  Repository,
+  UnitRecord,
+} from "../db/repository.js";
 import {
   AuthService,
   type PasskeyAssertionInput,
   SlidingWindowRateLimiter,
 } from "../services/auth.js";
 import { buildProductionBatch } from "../services/merkle.js";
-import { formatPrintableExport, toCsvExport } from "../services/qr.js";
+import { CSV_HEADER, formatPrintableExport, toCsvRows } from "../services/qr.js";
 import type { RelayerService } from "../services/relayer.js";
 import {
   type SorobanTransactionService,
@@ -58,6 +64,19 @@ function getCallerIp(c: Context): string {
 function anonymizeAddress(addr: string): string {
   if (addr.length <= 10) return addr;
   return `${addr.slice(0, 5)}...${addr.slice(-4)}`;
+}
+
+function parsePaginationQuery(c: Context): PaginationParams {
+  const rawLimit = c.req.query("limit");
+  const rawOffset = c.req.query("offset");
+  const cursor = c.req.query("cursor");
+  const limit = rawLimit !== undefined ? Number.parseInt(rawLimit, 10) : undefined;
+  const offset = rawOffset !== undefined ? Number.parseInt(rawOffset, 10) : undefined;
+  return {
+    limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
+    offset: offset !== undefined && Number.isFinite(offset) ? offset : undefined,
+    cursor: cursor || undefined,
+  };
 }
 
 export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVariables }> {
@@ -293,12 +312,12 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     const [brand, serviceCenters, batches] = await Promise.all([
       deps.repo.getBrand(caller),
       deps.repo.listBrandServiceCenters(caller),
-      deps.repo.listBrandBatches(caller),
+      deps.repo.listBrandBatches(caller, { limit: 1, offset: 0 }),
     ]);
     return c.json({
       brand,
       serviceCenters,
-      batchCount: batches.length,
+      batchCount: batches.total,
     });
   });
 
@@ -571,7 +590,54 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
         ownerAnonymized: anonymizeAddress(unit.owner),
       },
       claims,
-      timeline: events,
+      timeline: events.items,
+    });
+  });
+
+  router.get("/units/:unitId/provenance", async (c) => {
+    const unitId = c.req.param("unitId");
+    const unit = await deps.repo.getUnit(unitId);
+    if (!unit) {
+      return c.json({ error: "UnitNotFound" }, 404);
+    }
+
+    const graph = await deps.repo.getProvenanceGraph(unitId);
+
+    let callerAccount: string | null = null;
+    const header = c.req.header("authorization");
+    if (header?.startsWith("Bearer ")) {
+      try {
+        callerAccount = deps.auth.verifyToken(header.slice("Bearer ".length).trim()).sub;
+      } catch {
+        callerAccount = null;
+      }
+    }
+
+    const isPrivilegedCaller =
+      callerAccount !== null && (callerAccount === unit.owner || callerAccount === unit.brand);
+
+    if (isPrivilegedCaller) {
+      return c.json(graph);
+    }
+
+    const anonymizeNode = (nodeId: string): string => {
+      if (!nodeId || nodeId === unit.brand || nodeId === "RETIRED") {
+        return nodeId;
+      }
+      return anonymizeAddress(nodeId);
+    };
+
+    return c.json({
+      unitId: graph.unitId,
+      nodes: graph.nodes.map((n) => ({
+        id: anonymizeNode(n.id),
+        label: anonymizeNode(n.label),
+      })),
+      edges: graph.edges.map((e) => ({
+        ...e,
+        fromNode: anonymizeNode(e.fromNode),
+        toNode: anonymizeNode(e.toNode),
+      })),
     });
   });
 
@@ -580,18 +646,69 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     if (c.get("callerAccount") !== owner) {
       return c.json({ error: "Forbidden" }, 403);
     }
-    const units = await deps.repo.listOwnerUnits(owner);
-    return c.json({ units });
+    const statusParam = c.req.query("status");
+    const validStatuses = new Set<UnitRecord["status"]>([
+      "Active",
+      "Flagged",
+      "Recalled",
+      "Retired",
+    ]);
+    if (statusParam !== undefined && !validStatuses.has(statusParam as UnitRecord["status"])) {
+      return c.json({ error: "InvalidStatusFilter" }, 400);
+    }
+    const page = await deps.repo.listOwnerUnits(owner, parsePaginationQuery(c), {
+      status: statusParam as UnitRecord["status"] | undefined,
+    });
+    return c.json({
+      units: page.items,
+      ...page,
+    });
   });
 
   // ---------------------------------------------------------------------------
   // Brand Production Batches, Printing Export & Recalls
   // ---------------------------------------------------------------------------
 
+  router.get("/brands/analytics", requireAuth, async (c) => {
+    const caller = c.get("callerAccount");
+    const batches = await deps.repo.getBrandAnalytics(caller);
+    const totals = batches.reduce(
+      (acc, b) => ({
+        totalUnits: acc.totalUnits + b.totalUnits,
+        activatedUnits: acc.activatedUnits + b.activatedUnits,
+        recalledUnits: acc.recalledUnits + b.recalledUnits,
+        flaggedUnits: acc.flaggedUnits + b.flaggedUnits,
+        duplicateAttempts: acc.duplicateAttempts + b.duplicateAttempts,
+        suspiciousScanUnits: acc.suspiciousScanUnits + b.suspiciousScanUnits,
+        claimsFiled: acc.claimsFiled + b.claimsFiled,
+      }),
+      {
+        totalUnits: 0,
+        activatedUnits: 0,
+        recalledUnits: 0,
+        flaggedUnits: 0,
+        duplicateAttempts: 0,
+        suspiciousScanUnits: 0,
+        claimsFiled: 0,
+      },
+    );
+    return c.json({ brand: caller, batches, totals });
+  });
+
   router.get("/brands/batches", requireAuth, async (c) => {
     const caller = c.get("callerAccount");
-    const batches = await deps.repo.listBrandBatches(caller);
-    return c.json({ batches });
+    const recalledParam = c.req.query("recalled");
+    let recalled: boolean | undefined;
+    if (recalledParam === "true") recalled = true;
+    else if (recalledParam === "false") recalled = false;
+    else if (recalledParam !== undefined) {
+      return c.json({ error: "InvalidRecalledFilter" }, 400);
+    }
+    const page = await deps.repo.listBrandBatches(caller, parsePaginationQuery(c), { recalled });
+    return c.json({
+      batches: page.items,
+      ...page,
+    });
   });
 
   router.post("/brands/batches", requireAuth, rateLimitWrite("brand-write"), async (c) => {
@@ -668,46 +785,126 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     const batchId = c.req.param("id") ?? "";
     const format = c.req.query("format") ?? "json";
     const purgeAfterExport = c.req.query("purge") === "true";
-    const includeQrSvg = c.req.query("qrSvg") !== "false";
+    const includeQrSvg = format !== "csv" && c.req.query("qrSvg") !== "false";
 
     const batch = await deps.repo.getBatch(caller, batchId);
     if (!batch) {
       return c.json({ error: "BatchNotFound" }, 404);
     }
 
-    const units = await deps.repo.getBatchUnits(caller, batchId);
+    const CSV_PAGE_SIZE = 500;
+
+    if (format === "csv") {
+      try {
+        const firstPage = await deps.repo.getBatchUnits(
+          caller,
+          batchId,
+          { limit: CSV_PAGE_SIZE, offset: 0 },
+          CSV_PAGE_SIZE,
+        );
+        const firstPrintable = formatPrintableExport(
+          firstPage.items,
+          deps.config.appBaseUrl,
+          deps.config.batchEncryptionKey,
+          false,
+        );
+
+        c.header("Content-Type", "text/csv; charset=utf-8");
+        c.header(
+          "Content-Disposition",
+          `attachment; filename="batch-${batchId.slice(0, 12)}.csv"`,
+        );
+
+        return streamText(c, async (stream) => {
+          await stream.write(CSV_HEADER);
+          if (firstPrintable.length > 0) {
+            await stream.write(`\n${toCsvRows(firstPrintable)}`);
+          }
+
+          let offset = firstPage.items.length;
+          let hasMore = firstPage.hasMore;
+          while (hasMore) {
+            const page = await deps.repo.getBatchUnits(
+              caller,
+              batchId,
+              { limit: CSV_PAGE_SIZE, offset },
+              CSV_PAGE_SIZE,
+            );
+            if (page.items.length === 0) break;
+            const printable = formatPrintableExport(
+              page.items,
+              deps.config.appBaseUrl,
+              deps.config.batchEncryptionKey,
+              false,
+            );
+            await stream.write(`\n${toCsvRows(printable)}`);
+            offset += page.items.length;
+            hasMore = page.hasMore;
+          }
+
+          if (purgeAfterExport) {
+            await deps.repo.purgeBatchSecrets(caller, batchId);
+          }
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "ExportFailed";
+        return c.json({ error: msg }, msg === "SecretsAlreadyPurged" ? 410 : 400);
+      }
+    }
+
     try {
-      const printable = formatPrintableExport(
-        units,
-        deps.config.appBaseUrl,
-        deps.config.batchEncryptionKey,
-        includeQrSvg,
-      );
+      const allPrintable = [];
+      let offset = 0;
+      while (true) {
+        const page = await deps.repo.getBatchUnits(
+          caller,
+          batchId,
+          { limit: CSV_PAGE_SIZE, offset },
+          CSV_PAGE_SIZE,
+        );
+        const printable = formatPrintableExport(
+          page.items,
+          deps.config.appBaseUrl,
+          deps.config.batchEncryptionKey,
+          includeQrSvg,
+        );
+        allPrintable.push(...printable);
+        if (!page.hasMore) break;
+        offset += page.items.length;
+      }
 
       if (purgeAfterExport) {
         await deps.repo.purgeBatchSecrets(caller, batchId);
       }
 
-      if (format === "csv") {
-        const csv = toCsvExport(printable);
-        return c.text(csv, 200, {
-          "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="batch-${batchId.slice(0, 12)}.csv"`,
-        });
-      }
-
       return c.json({
         batchId,
         merkleRoot: batch.merkleRoot,
-        unitCount: printable.length,
+        unitCount: allPrintable.length,
         secretsPurged: purgeAfterExport,
-        units: printable,
+        units: allPrintable,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "ExportFailed";
       return c.json({ error: msg }, msg === "SecretsAlreadyPurged" ? 410 : 400);
     }
   });
+
+  router.post(
+    "/brands/batches/:id/purge-secrets",
+    requireAuth,
+    rateLimitWrite("brand-write"),
+    async (c) => {
+      const caller = c.get("callerAccount");
+      const batchId = c.req.param("id") ?? "";
+      const batch = await deps.repo.getBatch(caller, batchId);
+      if (!batch) {
+        return c.json({ error: "BatchNotFound" }, 404);
+      }
+      await deps.repo.purgeBatchSecrets(caller, batchId);
+      return c.json({ batchId, secretsPurged: true });
+    },
+  );
 
   router.post("/brands/recall", requireAuth, rateLimitWrite("brand-write"), async (c) => {
     const caller = c.get("callerAccount");
@@ -1059,8 +1256,27 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     if (c.get("callerAccount") !== address) {
       return c.json({ error: "Forbidden" }, 403);
     }
-    const claims = await deps.repo.listServiceCenterClaims(address);
-    return c.json({ claims });
+    const outcomeParam = c.req.query("outcome");
+    const validOutcomes = new Set<ClaimRecord["outcome"]>([
+      "Pending",
+      "Approved",
+      "Rejected",
+      "Repaired",
+      "Replaced",
+    ]);
+    if (
+      outcomeParam !== undefined &&
+      !validOutcomes.has(outcomeParam as ClaimRecord["outcome"])
+    ) {
+      return c.json({ error: "InvalidOutcomeFilter" }, 400);
+    }
+    const page = await deps.repo.listServiceCenterClaims(address, parsePaginationQuery(c), {
+      outcome: outcomeParam as ClaimRecord["outcome"] | undefined,
+    });
+    return c.json({
+      claims: page.items,
+      ...page,
+    });
   });
 
   router.post("/claims", requireAuth, rateLimitWrite("claims"), async (c) => {

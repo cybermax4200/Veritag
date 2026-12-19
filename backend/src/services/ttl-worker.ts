@@ -38,49 +38,58 @@ export class TtlMaintenanceWorker {
   }
 
   async runSweep(): Promise<TtlSweepReport> {
-    const [batches, units] = await Promise.all([
-      this.repo.listAllBatches(),
-      this.repo.listAllUnits(),
-    ]);
-
+    let batchesChecked = 0;
     let batchesBumped = 0;
-    let unitsBumped = 0;
-
-    for (const batch of batches) {
-      if (batch.recalled) continue;
-      try {
-        await this.sorobanTx.relayContractCall({
-          contractId: this.config.registryContractId,
-          method: "bump_batch_ttl",
-          args: [
-            Address.fromString(batch.brand).toScVal(),
-            xdr.ScVal.scvBytes(hexToBytes32(batch.batchId)),
-          ],
-        });
-        batchesBumped++;
-      } catch {
-        // Continue sweeping remaining batches
+    let batchOffset = 0;
+    while (true) {
+      const page = await this.repo.listAllBatches({ limit: 100, offset: batchOffset }, { recalled: false });
+      batchesChecked += page.items.length;
+      for (const batch of page.items) {
+        try {
+          await this.sorobanTx.relayContractCall({
+            contractId: this.config.registryContractId,
+            method: "bump_batch_ttl",
+            args: [
+              Address.fromString(batch.brand).toScVal(),
+              xdr.ScVal.scvBytes(hexToBytes32(batch.batchId)),
+            ],
+          });
+          batchesBumped++;
+        } catch {
+          // Continue sweeping remaining batches
+        }
       }
+      if (!page.hasMore) break;
+      batchOffset += page.items.length;
     }
 
+    let unitsChecked = 0;
+    let unitsBumped = 0;
+    let unitOffset = 0;
     const nowSec = Math.floor(Date.now() / 1000);
-    for (const unit of units) {
-      if (unit.status !== "Active" || unit.warrantyExpiry < nowSec) continue;
-      try {
-        await this.sorobanTx.relayContractCall({
-          contractId: this.config.registryContractId,
-          method: "bump_unit_ttl",
-          args: [xdr.ScVal.scvBytes(hexToBytes32(unit.unitId))],
-        });
-        unitsBumped++;
-      } catch {
-        // Continue sweeping remaining units
+    while (true) {
+      const page = await this.repo.listAllUnits({ limit: 100, offset: unitOffset }, { status: "Active" });
+      unitsChecked += page.items.length;
+      for (const unit of page.items) {
+        if (unit.warrantyExpiry < nowSec) continue;
+        try {
+          await this.sorobanTx.relayContractCall({
+            contractId: this.config.registryContractId,
+            method: "bump_unit_ttl",
+            args: [xdr.ScVal.scvBytes(hexToBytes32(unit.unitId))],
+          });
+          unitsBumped++;
+        } catch {
+          // Continue sweeping remaining units
+        }
       }
+      if (!page.hasMore) break;
+      unitOffset += page.items.length;
     }
 
     const report: TtlSweepReport = {
-      batchesChecked: batches.length,
-      unitsChecked: units.length,
+      batchesChecked,
+      unitsChecked,
       batchesBumped,
       unitsBumped,
       lastSweepAt: new Date().toISOString(),

@@ -122,6 +122,109 @@ function buildProvenanceGraph(unitId: string, edges: ProvenanceEdgeRecord[]): Pr
   return { unitId, nodes, edges };
 }
 
+export const DEFAULT_PAGE_LIMIT = 50;
+export const MAX_PAGE_LIMIT = 100;
+
+export interface PaginationParams {
+  limit?: number;
+  offset?: number;
+  cursor?: string;
+}
+
+export interface PaginatedResult<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface BatchFilter {
+  recalled?: boolean;
+}
+
+export interface UnitFilter {
+  status?: UnitRecord["status"];
+}
+
+export interface ClaimFilter {
+  outcome?: ClaimRecord["outcome"];
+}
+
+export interface BrandBatchAnalytics {
+  batchId: string;
+  totalUnits: number;
+  activatedUnits: number;
+  recalledUnits: number;
+  flaggedUnits: number;
+  duplicateAttempts: number;
+  suspiciousScanUnits: number;
+  claimsFiled: number;
+}
+
+export function decodeCursorOffset(cursor?: string): number {
+  if (!cursor) return 0;
+  try {
+    const decoded = Buffer.from(cursor, "base64url").toString("utf8");
+    const parsed = Number.parseInt(decoded, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function encodeCursorOffset(offset: number): string {
+  return Buffer.from(String(offset), "utf8").toString("base64url");
+}
+
+export function normalizePagination(
+  params?: PaginationParams,
+  maxLimit = MAX_PAGE_LIMIT,
+): { limit: number; offset: number } {
+  const rawLimit = params?.limit;
+  const limit =
+    typeof rawLimit === "number" && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(Math.floor(rawLimit), maxLimit))
+      : DEFAULT_PAGE_LIMIT;
+
+  const rawOffset =
+    params?.offset !== undefined ? params.offset : decodeCursorOffset(params?.cursor);
+  const offset =
+    typeof rawOffset === "number" && Number.isFinite(rawOffset)
+      ? Math.max(0, Math.floor(rawOffset))
+      : 0;
+
+  return { limit, offset };
+}
+
+export function buildPaginatedResult<T>(
+  items: T[],
+  total: number,
+  limit: number,
+  offset: number,
+): PaginatedResult<T> {
+  const hasMore = offset + items.length < total;
+  return {
+    items,
+    total,
+    limit,
+    offset,
+    hasMore,
+    nextCursor: hasMore ? encodeCursorOffset(offset + items.length) : null,
+  };
+}
+
+export function paginateArray<T>(
+  allItems: T[],
+  params?: PaginationParams,
+  maxLimit = MAX_PAGE_LIMIT,
+): PaginatedResult<T> {
+  const { limit, offset } = normalizePagination(params, maxLimit);
+  const sliced = allItems.slice(offset, offset + limit);
+  return buildPaginatedResult(sliced, allItems.length, limit, offset);
+}
+
 export interface Repository {
   upsertBrand(brand: BrandRecord): Promise<void>;
   getBrand(address: string): Promise<BrandRecord | null>;
@@ -131,9 +234,21 @@ export interface Repository {
 
   insertBatch(batch: BatchRecord, units: BatchUnitProvisionRecord[]): Promise<void>;
   getBatch(brand: string, batchId: string): Promise<BatchRecord | null>;
-  listBrandBatches(brand: string): Promise<BatchRecord[]>;
-  listAllBatches(): Promise<BatchRecord[]>;
-  getBatchUnits(brand: string, batchId: string): Promise<BatchUnitProvisionRecord[]>;
+  listBrandBatches(
+    brand: string,
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>>;
+  listAllBatches(
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>>;
+  getBatchUnits(
+    brand: string,
+    batchId: string,
+    pagination?: PaginationParams,
+    maxLimit?: number,
+  ): Promise<PaginatedResult<BatchUnitProvisionRecord>>;
   getBatchUnitBySerialHash(
     brand: string,
     batchId: string,
@@ -144,12 +259,22 @@ export interface Repository {
 
   upsertUnit(unit: UnitRecord): Promise<void>;
   getUnit(unitId: string): Promise<UnitRecord | null>;
-  listOwnerUnits(owner: string): Promise<UnitRecord[]>;
-  listAllUnits(): Promise<UnitRecord[]>;
+  listOwnerUnits(
+    owner: string,
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>>;
+  listAllUnits(
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>>;
   recordScan(unitId: string, ipHash: string, uaHash: string): Promise<number>;
 
   appendEvent(event: UnitEventRecord): Promise<void>;
-  getUnitEvents(unitId: string): Promise<UnitEventRecord[]>;
+  getUnitEvents(
+    unitId: string,
+    pagination?: PaginationParams,
+  ): Promise<PaginatedResult<UnitEventRecord>>;
 
   setTransferOffer(offer: TransferOfferCache): Promise<void>;
   getTransferOffer(unitId: string): Promise<TransferOfferCache | null>;
@@ -158,7 +283,11 @@ export interface Repository {
   upsertClaim(claim: ClaimRecord): Promise<void>;
   getClaim(unitId: string, claimId: number): Promise<ClaimRecord | null>;
   listUnitClaims(unitId: string): Promise<ClaimRecord[]>;
-  listServiceCenterClaims(serviceCenter: string): Promise<ClaimRecord[]>;
+  listServiceCenterClaims(
+    serviceCenter: string,
+    pagination?: PaginationParams,
+    filter?: ClaimFilter,
+  ): Promise<PaginatedResult<ClaimRecord>>;
 
   saveFileMetadata(file: FileMetadataRecord): Promise<void>;
   getFileMetadata(hash: string): Promise<FileMetadataRecord | null>;
@@ -168,6 +297,7 @@ export interface Repository {
   getPasskeyWalletByAddress(walletAddress: string): Promise<PasskeyWalletRecord | null>;
 
   getProvenanceGraph(unitId: string): Promise<ProvenanceGraph>;
+  getBrandAnalytics(brand: string): Promise<BrandBatchAnalytics[]>;
 }
 
 export class InMemoryRepository implements Repository {
@@ -227,18 +357,37 @@ export class InMemoryRepository implements Repository {
     return this.batches.get(`${brand}:${batchId}`) ?? null;
   }
 
-  async listBrandBatches(brand: string): Promise<BatchRecord[]> {
-    return [...this.batches.values()].filter((b) => b.brand === brand);
+  async listBrandBatches(
+    brand: string,
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const filtered = [...this.batches.values()].filter(
+      (b) => b.brand === brand && (filter?.recalled === undefined || b.recalled === filter.recalled),
+    );
+    return paginateArray(filtered, pagination);
   }
 
-  async listAllBatches(): Promise<BatchRecord[]> {
-    return [...this.batches.values()];
+  async listAllBatches(
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const filtered = [...this.batches.values()].filter(
+      (b) => filter?.recalled === undefined || b.recalled === filter.recalled,
+    );
+    return paginateArray(filtered, pagination);
   }
 
-  async getBatchUnits(brand: string, batchId: string): Promise<BatchUnitProvisionRecord[]> {
-    return [...this.batchUnits.values()].filter(
+  async getBatchUnits(
+    brand: string,
+    batchId: string,
+    pagination?: PaginationParams,
+    maxLimit = MAX_PAGE_LIMIT,
+  ): Promise<PaginatedResult<BatchUnitProvisionRecord>> {
+    const filtered = [...this.batchUnits.values()].filter(
       (u) => u.brand === brand && u.batchId === batchId,
     );
+    return paginateArray(filtered, pagination, maxLimit);
   }
 
   async getBatchUnitBySerialHash(
@@ -287,12 +436,25 @@ export class InMemoryRepository implements Repository {
     return { ...u, scanCount: this.scans.get(unitId) ?? u.scanCount };
   }
 
-  async listOwnerUnits(owner: string): Promise<UnitRecord[]> {
-    return [...this.units.values()].filter((u) => u.owner === owner);
+  async listOwnerUnits(
+    owner: string,
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const filtered = [...this.units.values()].filter(
+      (u) => u.owner === owner && (filter?.status === undefined || u.status === filter.status),
+    );
+    return paginateArray(filtered, pagination);
   }
 
-  async listAllUnits(): Promise<UnitRecord[]> {
-    return [...this.units.values()];
+  async listAllUnits(
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const filtered = [...this.units.values()].filter(
+      (u) => filter?.status === undefined || u.status === filter.status,
+    );
+    return paginateArray(filtered, pagination);
   }
 
   async recordScan(unitId: string, _ipHash: string, _uaHash: string): Promise<number> {
@@ -343,10 +505,14 @@ export class InMemoryRepository implements Repository {
     }
   }
 
-  async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
-    return [...this.events.values()]
+  async getUnitEvents(
+    unitId: string,
+    pagination?: PaginationParams,
+  ): Promise<PaginatedResult<UnitEventRecord>> {
+    const sorted = [...this.events.values()]
       .filter((e) => e.unitId === unitId)
       .sort((a, b) => a.ledger - b.ledger);
+    return paginateArray(sorted, pagination);
   }
 
   async setTransferOffer(offer: TransferOfferCache): Promise<void> {
@@ -375,8 +541,17 @@ export class InMemoryRepository implements Repository {
       .sort((a, b) => a.claimId - b.claimId);
   }
 
-  async listServiceCenterClaims(serviceCenter: string): Promise<ClaimRecord[]> {
-    return [...this.claims.values()].filter((c) => c.serviceCenter === serviceCenter);
+  async listServiceCenterClaims(
+    serviceCenter: string,
+    pagination?: PaginationParams,
+    filter?: ClaimFilter,
+  ): Promise<PaginatedResult<ClaimRecord>> {
+    const filtered = [...this.claims.values()].filter(
+      (c) =>
+        c.serviceCenter === serviceCenter &&
+        (filter?.outcome === undefined || c.outcome === filter.outcome),
+    );
+    return paginateArray(filtered, pagination);
   }
 
   async saveFileMetadata(file: FileMetadataRecord): Promise<void> {
@@ -409,6 +584,51 @@ export class InMemoryRepository implements Repository {
       .filter((e) => e.unitId === unitId)
       .sort((a, b) => a.blockTime.localeCompare(b.blockTime) || a.id.localeCompare(b.id));
     return buildProvenanceGraph(unitId, edges);
+  }
+
+  async getBrandAnalytics(brand: string): Promise<BrandBatchAnalytics[]> {
+    const brandBatches = [...this.batches.values()].filter((b) => b.brand === brand);
+    const unitsByBatch = new Map<string, UnitRecord[]>();
+    const unitBatchMap = new Map<string, string>();
+    for (const u of this.units.values()) {
+      if (u.brand !== brand) continue;
+      unitBatchMap.set(u.unitId, u.batchId);
+      const list = unitsByBatch.get(u.batchId);
+      if (list) list.push(u);
+      else unitsByBatch.set(u.batchId, [u]);
+    }
+
+    const claimsByBatch = new Map<string, number>();
+    for (const c of this.claims.values()) {
+      const batchId = unitBatchMap.get(c.unitId);
+      if (batchId) {
+        claimsByBatch.set(batchId, (claimsByBatch.get(batchId) ?? 0) + 1);
+      }
+    }
+
+    return brandBatches.map((b) => {
+      const batchUnits = unitsByBatch.get(b.batchId) ?? [];
+      let recalledUnits = 0;
+      let flaggedUnits = 0;
+      let duplicateAttempts = 0;
+      let suspiciousScanUnits = 0;
+      for (const u of batchUnits) {
+        if (u.status === "Recalled") recalledUnits++;
+        if (u.status === "Flagged") flaggedUnits++;
+        duplicateAttempts += u.duplicateAttempts;
+        if ((this.scans.get(u.unitId) ?? u.scanCount) > 50) suspiciousScanUnits++;
+      }
+      return {
+        batchId: b.batchId,
+        totalUnits: b.unitCount,
+        activatedUnits: batchUnits.length,
+        recalledUnits,
+        flaggedUnits,
+        duplicateAttempts,
+        suspiciousScanUnits,
+        claimsFiled: claimsByBatch.get(b.batchId) ?? 0,
+      };
+    });
   }
 }
 
@@ -686,45 +906,99 @@ export class PostgresRepository implements Repository {
     };
   }
 
-  async listBrandBatches(brand: string): Promise<BatchRecord[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM batches WHERE brand = $1 ORDER BY created_at DESC`,
-      [brand],
+  async listBrandBatches(
+    brand: string,
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions = ["brand = $1"];
+    const params: unknown[] = [brand];
+    if (filter?.recalled !== undefined) {
+      params.push(filter.recalled);
+      conditions.push(`recalled = $${params.length}`);
+    }
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM batches ${whereClause}`,
+      params,
     );
-    return res.rows.map((row) => ({
-      brand: String(row.brand),
-      batchId: String(row.batch_id),
-      merkleRoot: String(row.merkle_root),
-      warrantyMonths: Number(row.warranty_months),
-      productMetaHash: String(row.product_meta_hash),
-      unitCount: Number(row.unit_count),
-      recalled: Boolean(row.recalled),
-      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
-      createdAt: new Date(String(row.created_at)).toISOString(),
-    }));
-  }
+    const total = Number(countRes.rows[0]?.total ?? 0);
 
-  async listAllBatches(): Promise<BatchRecord[]> {
-    const res = await this.pool.query(`SELECT * FROM batches ORDER BY created_at DESC`);
-    return res.rows.map((row) => ({
-      brand: String(row.brand),
-      batchId: String(row.batch_id),
-      merkleRoot: String(row.merkle_root),
-      warrantyMonths: Number(row.warranty_months),
-      productMetaHash: String(row.product_meta_hash),
-      unitCount: Number(row.unit_count),
-      recalled: Boolean(row.recalled),
-      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
-      createdAt: new Date(String(row.created_at)).toISOString(),
-    }));
-  }
-
-  async getBatchUnits(brand: string, batchId: string): Promise<BatchUnitProvisionRecord[]> {
     const res = await this.pool.query(
-      `SELECT * FROM batch_units WHERE brand = $1 AND batch_id = $2 ORDER BY created_at ASC`,
+      `SELECT * FROM batches ${whereClause} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
+      brand: String(row.brand),
+      batchId: String(row.batch_id),
+      merkleRoot: String(row.merkle_root),
+      warrantyMonths: Number(row.warranty_months),
+      productMetaHash: String(row.product_meta_hash),
+      unitCount: Number(row.unit_count),
+      recalled: Boolean(row.recalled),
+      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    }));
+    return buildPaginatedResult(items, total, limit, offset);
+  }
+
+  async listAllBatches(
+    pagination?: PaginationParams,
+    filter?: BatchFilter,
+  ): Promise<PaginatedResult<BatchRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.recalled !== undefined) {
+      params.push(filter.recalled);
+      conditions.push(`recalled = $${params.length}`);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM batches ${whereClause}`,
+      params,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM batches ${whereClause} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
+      brand: String(row.brand),
+      batchId: String(row.batch_id),
+      merkleRoot: String(row.merkle_root),
+      warrantyMonths: Number(row.warranty_months),
+      productMetaHash: String(row.product_meta_hash),
+      unitCount: Number(row.unit_count),
+      recalled: Boolean(row.recalled),
+      recallReasonHash: row.recall_reason_hash ? String(row.recall_reason_hash) : null,
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    }));
+    return buildPaginatedResult(items, total, limit, offset);
+  }
+
+  async getBatchUnits(
+    brand: string,
+    batchId: string,
+    pagination?: PaginationParams,
+    maxLimit = MAX_PAGE_LIMIT,
+  ): Promise<PaginatedResult<BatchUnitProvisionRecord>> {
+    const { limit, offset } = normalizePagination(pagination, maxLimit);
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM batch_units WHERE brand = $1 AND batch_id = $2`,
       [brand, batchId],
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM batch_units WHERE brand = $1 AND batch_id = $2 ORDER BY created_at ASC LIMIT $3 OFFSET $4`,
+      [brand, batchId, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       brand: String(row.brand),
       batchId: String(row.batch_id),
@@ -735,6 +1009,7 @@ export class PostgresRepository implements Repository {
       proof: row.proof as string[],
       exportedAt: row.exported_at ? new Date(String(row.exported_at)).toISOString() : null,
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async getBatchUnitBySerialHash(
@@ -822,12 +1097,31 @@ export class PostgresRepository implements Repository {
     };
   }
 
-  async listOwnerUnits(owner: string): Promise<UnitRecord[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM units WHERE owner = $1 ORDER BY activated_at DESC`,
-      [owner],
+  async listOwnerUnits(
+    owner: string,
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions = ["owner = $1"];
+    const params: unknown[] = [owner];
+    if (filter?.status !== undefined) {
+      params.push(filter.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM units ${whereClause}`,
+      params,
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM units ${whereClause} ORDER BY activated_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       brand: String(row.brand),
       batchId: String(row.batch_id),
@@ -839,11 +1133,33 @@ export class PostgresRepository implements Repository {
       duplicateAttempts: Number(row.duplicate_attempts),
       scanCount: Number(row.scan_count),
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
-  async listAllUnits(): Promise<UnitRecord[]> {
-    const res = await this.pool.query(`SELECT * FROM units ORDER BY activated_at DESC`);
-    return res.rows.map((row) => ({
+  async listAllUnits(
+    pagination?: PaginationParams,
+    filter?: UnitFilter,
+  ): Promise<PaginatedResult<UnitRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status !== undefined) {
+      params.push(filter.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM units ${whereClause}`,
+      params,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM units ${whereClause} ORDER BY activated_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       brand: String(row.brand),
       batchId: String(row.batch_id),
@@ -855,6 +1171,7 @@ export class PostgresRepository implements Repository {
       duplicateAttempts: Number(row.duplicate_attempts),
       scanCount: Number(row.scan_count),
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async recordScan(unitId: string, ipHash: string, uaHash: string): Promise<number> {
@@ -893,12 +1210,22 @@ export class PostgresRepository implements Repository {
     );
   }
 
-  async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY ledger ASC, created_at ASC`,
+  async getUnitEvents(
+    unitId: string,
+    pagination?: PaginationParams,
+  ): Promise<PaginatedResult<UnitEventRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM unit_events WHERE unit_id = $1`,
       [unitId],
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY ledger ASC, created_at ASC LIMIT $2 OFFSET $3`,
+      [unitId, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       id: String(row.id),
       unitId: row.unit_id ? String(row.unit_id) : null,
       brand: row.brand ? String(row.brand) : null,
@@ -910,6 +1237,7 @@ export class PostgresRepository implements Repository {
       finalized: Boolean(row.finalized),
       createdAt: new Date(String(row.created_at)).toISOString(),
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async setTransferOffer(offer: TransferOfferCache): Promise<void> {
@@ -992,12 +1320,31 @@ export class PostgresRepository implements Repository {
     }));
   }
 
-  async listServiceCenterClaims(serviceCenter: string): Promise<ClaimRecord[]> {
-    const res = await this.pool.query(
-      `SELECT * FROM claims WHERE service_center = $1 ORDER BY filed_at DESC`,
-      [serviceCenter],
+  async listServiceCenterClaims(
+    serviceCenter: string,
+    pagination?: PaginationParams,
+    filter?: ClaimFilter,
+  ): Promise<PaginatedResult<ClaimRecord>> {
+    const { limit, offset } = normalizePagination(pagination);
+    const conditions = ["service_center = $1"];
+    const params: unknown[] = [serviceCenter];
+    if (filter?.outcome !== undefined) {
+      params.push(filter.outcome);
+      conditions.push(`outcome = $${params.length}`);
+    }
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS total FROM claims ${whereClause}`,
+      params,
     );
-    return res.rows.map((row) => ({
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const res = await this.pool.query(
+      `SELECT * FROM claims ${whereClause} ORDER BY filed_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const items = res.rows.map((row) => ({
       unitId: String(row.unit_id),
       claimId: Number(row.claim_id),
       serviceCenter: String(row.service_center),
@@ -1006,6 +1353,7 @@ export class PostgresRepository implements Repository {
       filedAt: Number(row.filed_at),
       resolvedAt: row.resolved_at !== null ? Number(row.resolved_at) : null,
     }));
+    return buildPaginatedResult(items, total, limit, offset);
   }
 
   async saveFileMetadata(file: FileMetadataRecord): Promise<void> {
@@ -1106,5 +1454,36 @@ export class PostgresRepository implements Repository {
       blockTime: new Date(String(row.block_time)).toISOString(),
     }));
     return buildProvenanceGraph(unitId, edges);
+  }
+
+  async getBrandAnalytics(brand: string): Promise<BrandBatchAnalytics[]> {
+    const res = await this.pool.query(
+      `SELECT
+         b.batch_id,
+         b.unit_count::bigint AS total_units,
+         COUNT(DISTINCT u.unit_id)::bigint AS activated_units,
+         COUNT(DISTINCT u.unit_id) FILTER (WHERE u.status = 'Recalled')::bigint AS recalled_units,
+         COUNT(DISTINCT u.unit_id) FILTER (WHERE u.status = 'Flagged')::bigint AS flagged_units,
+         COALESCE(SUM(u.duplicate_attempts), 0)::bigint AS duplicate_attempts,
+         COUNT(DISTINCT u.unit_id) FILTER (WHERE u.scan_count > 50)::bigint AS suspicious_scan_units,
+         COUNT(c.claim_id)::bigint AS claims_filed
+       FROM batches b
+       LEFT JOIN units u ON u.brand = b.brand AND u.batch_id = b.batch_id
+       LEFT JOIN claims c ON c.unit_id = u.unit_id
+       WHERE b.brand = $1
+       GROUP BY b.batch_id, b.unit_count, b.created_at
+       ORDER BY b.created_at DESC`,
+      [brand],
+    );
+    return res.rows.map((row) => ({
+      batchId: String(row.batch_id),
+      totalUnits: Number(row.total_units),
+      activatedUnits: Number(row.activated_units),
+      recalledUnits: Number(row.recalled_units),
+      flaggedUnits: Number(row.flagged_units),
+      duplicateAttempts: Number(row.duplicate_attempts),
+      suspiciousScanUnits: Number(row.suspicious_scan_units),
+      claimsFiled: Number(row.claims_filed),
+    }));
   }
 }
