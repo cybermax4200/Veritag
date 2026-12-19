@@ -297,7 +297,8 @@ export interface Repository {
   getPasskeyWalletByAddress(walletAddress: string): Promise<PasskeyWalletRecord | null>;
 
   getProvenanceGraph(unitId: string): Promise<ProvenanceGraph>;
-  getBrandAnalytics(brand: string): Promise<BrandBatchAnalytics[]>;
+  ping?(): Promise<boolean>;
+  close?(): Promise<void>;
 }
 
 export class InMemoryRepository implements Repository {
@@ -308,6 +309,10 @@ export class InMemoryRepository implements Repository {
   protected readonly units = new Map<string, UnitRecord>();
   protected readonly events = new Map<string, UnitEventRecord>();
   protected readonly offers = new Map<string, TransferOfferCache>();
+
+  async ping(): Promise<boolean> {
+    return true;
+  }
   protected readonly claims = new Map<string, ClaimRecord>();
   protected readonly files = new Map<string, FileMetadataRecord>();
   protected readonly scans = new Map<string, number>();
@@ -511,8 +516,11 @@ export class InMemoryRepository implements Repository {
   ): Promise<PaginatedResult<UnitEventRecord>> {
     const sorted = [...this.events.values()]
       .filter((e) => e.unitId === unitId)
-      .sort((a, b) => a.ledger - b.ledger);
-    return paginateArray(sorted, pagination);
+      .sort((a, b) => {
+        const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+        if (timeDiff !== 0) return timeDiff;
+        return a.ledger - b.ledger;
+      });
   }
 
   async setTransferOffer(offer: TransferOfferCache): Promise<void> {
@@ -782,12 +790,25 @@ export class PostgresRepository implements Repository {
         : databaseUrlOrPool;
   }
 
+  getPool(): pg.Pool {
+    return this.pool;
+  }
+
   async ensureSchema(): Promise<MigrationResult> {
     return runDatabaseMigrations(this.pool);
   }
 
   async close(): Promise<void> {
     await this.pool.end();
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      await this.pool.query("SELECT 1");
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async upsertBrand(brand: BrandRecord): Promise<void> {
@@ -861,20 +882,33 @@ export class PostgresRepository implements Repository {
           batch.createdAt,
         ],
       );
-      for (const u of units) {
+      const chunkSize = 1000;
+      for (let i = 0; i < units.length; i += chunkSize) {
+        const chunk = units.slice(i, i + chunkSize);
+        const unitIds: string[] = [];
+        const brands: string[] = [];
+        const batchIds: string[] = [];
+        const serials: string[] = [];
+        const serialHashes: string[] = [];
+        const secretHashes: string[] = [];
+        const encryptedSecrets: (string | null)[] = [];
+        const proofs: string[] = [];
+
+        for (const u of chunk) {
+          unitIds.push(u.unitId);
+          brands.push(u.brand);
+          batchIds.push(u.batchId);
+          serials.push(u.serial);
+          serialHashes.push(u.serialHash);
+          secretHashes.push(u.secretHash);
+          encryptedSecrets.push(u.encryptedSecret);
+          proofs.push(JSON.stringify(u.proof));
+        }
+
         await client.query(
           `INSERT INTO batch_units (unit_id, brand, batch_id, serial, serial_hash, secret_hash, encrypted_secret, proof)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
-          [
-            u.unitId,
-            u.brand,
-            u.batchId,
-            u.serial,
-            u.serialHash,
-            u.secretHash,
-            u.encryptedSecret,
-            JSON.stringify(u.proof),
-          ],
+           SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::jsonb[])`,
+          [unitIds, brands, batchIds, serials, serialHashes, secretHashes, encryptedSecrets, proofs],
         );
       }
       await client.query("COMMIT");
@@ -1210,13 +1244,9 @@ export class PostgresRepository implements Repository {
     );
   }
 
-  async getUnitEvents(
-    unitId: string,
-    pagination?: PaginationParams,
-  ): Promise<PaginatedResult<UnitEventRecord>> {
-    const { limit, offset } = normalizePagination(pagination);
-    const countRes = await this.pool.query(
-      `SELECT COUNT(*)::bigint AS total FROM unit_events WHERE unit_id = $1`,
+  async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
+    const res = await this.pool.query(
+      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY created_at ASC, ledger ASC`,
       [unitId],
     );
     const total = Number(countRes.rows[0]?.total ?? 0);
